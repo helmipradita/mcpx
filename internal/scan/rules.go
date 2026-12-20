@@ -2,6 +2,7 @@ package scan
 
 import (
 	"bytes"
+	"compress/zlib"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
@@ -12,6 +13,7 @@ import (
 	_ "image/gif"
 	_ "image/jpeg"
 	_ "image/png"
+	"io"
 	"net/url"
 	"regexp"
 	"sort"
@@ -549,27 +551,36 @@ var (
 	chunkTextRe = regexp.MustCompile(`[\x20-\x7e]{64,}`)
 )
 
-const maxIconPixels = 16_000_000
+const (
+	maxIconPixels             = 16_000_000
+	maxIconMetadataText       = 512
+	maxIconMetadataDecompress = 64 << 10
+)
 
 // validRaster reports whether data decodes as a real PNG, JPEG or GIF (a full
 // decode, so chunk checksums and pixel data are checked), or is a well-formed
-// WebP container, and contains no printable-ASCII run of 200 or more
-// characters. The text-run rule is a heuristic: hidden data in pixel data or
-// metadata below that threshold is not detected.
+// WebP container, contains no printable-ASCII run of 200 or more characters,
+// and holds at most 512 bytes of printable ASCII across non-pixel metadata
+// chunks. The text-run and metadata-cap rules are heuristics: hidden data in
+// pixel data or metadata below those thresholds is not detected.
 func validRaster(data []byte) bool {
+	var metaOK func([]byte) bool
 	switch {
 	case bytes.HasPrefix(data, pngSig):
 		if !bytes.HasSuffix(data, pngEnd) {
 			return false
 		}
+		metaOK = pngMetadataOK
 	case bytes.HasPrefix(data, []byte{0xff, 0xd8, 0xff}):
 		if !bytes.HasSuffix(data, []byte{0xff, 0xd9}) {
 			return false
 		}
+		metaOK = jpegMetadataOK
 	case bytes.HasPrefix(data, []byte("GIF87a")) || bytes.HasPrefix(data, []byte("GIF89a")):
 		if data[len(data)-1] != 0x3b {
 			return false
 		}
+		metaOK = gifMetadataOK
 	case len(data) >= 16 && string(data[:4]) == "RIFF" && string(data[8:12]) == "WEBP":
 		if !validWebP(data) {
 			return false
@@ -585,7 +596,276 @@ func validRaster(data []byte) bool {
 	if _, _, err := image.Decode(bytes.NewReader(data)); err != nil {
 		return false
 	}
-	return !longTextRe.Match(data)
+	if longTextRe.Match(data) {
+		return false
+	}
+	return metaOK(data)
+}
+
+func countPrintableASCII(b []byte) int {
+	n := 0
+	for _, c := range b {
+		if c >= 0x20 && c <= 0x7e {
+			n++
+		}
+	}
+	return n
+}
+
+func zlibPrintableASCII(src []byte, limit int) (int, bool) {
+	zr, err := zlib.NewReader(bytes.NewReader(src))
+	if err != nil {
+		return 0, false
+	}
+	defer zr.Close()
+
+	lr := io.LimitReader(zr, maxIconMetadataDecompress+1)
+	var buf [512]byte
+	decompressed := 0
+	printable := 0
+	for {
+		n, err := lr.Read(buf[:])
+		if n > 0 {
+			decompressed += n
+			if decompressed > maxIconMetadataDecompress {
+				return 0, false
+			}
+			printable += countPrintableASCII(buf[:n])
+			if printable > limit {
+				return printable, true
+			}
+		}
+		if err == io.EOF {
+			return printable, true
+		}
+		if err != nil {
+			return 0, false
+		}
+	}
+}
+
+func pngMetadataOK(data []byte) bool {
+	pos := len(pngSig)
+	total := 0
+	for pos < len(data) {
+		if pos+12 > len(data) || data[pos]&0x80 != 0 {
+			return false
+		}
+		n := int(data[pos])<<24 | int(data[pos+1])<<16 | int(data[pos+2])<<8 | int(data[pos+3])
+		if n > len(data)-pos-12 {
+			return false
+		}
+		chunkType := string(data[pos+4 : pos+8])
+		payload := data[pos+8 : pos+8+n]
+		pos += 12 + n
+		switch chunkType {
+		case "tEXt":
+			total += countPrintableASCII(payload)
+		case "zTXt":
+			nul := bytes.IndexByte(payload, 0)
+			if nul < 0 || nul+2 > len(payload) || payload[nul+1] != 0 {
+				return false
+			}
+			total += countPrintableASCII(payload[:nul])
+			if total > maxIconMetadataText {
+				return false
+			}
+			c, ok := zlibPrintableASCII(payload[nul+2:], maxIconMetadataText-total)
+			if !ok {
+				return false
+			}
+			total += c
+		case "iTXt":
+			nul1 := bytes.IndexByte(payload, 0)
+			if nul1 < 0 || nul1+3 > len(payload) {
+				return false
+			}
+			compFlag := payload[nul1+1]
+			compMethod := payload[nul1+2]
+			rest := payload[nul1+3:]
+			nul2 := bytes.IndexByte(rest, 0)
+			if nul2 < 0 {
+				return false
+			}
+			langTag := rest[:nul2]
+			rest = rest[nul2+1:]
+			nul3 := bytes.IndexByte(rest, 0)
+			if nul3 < 0 {
+				return false
+			}
+			transKey := rest[:nul3]
+			text := rest[nul3+1:]
+			total += countPrintableASCII(payload[:nul1]) + countPrintableASCII(langTag) + countPrintableASCII(transKey)
+			if total > maxIconMetadataText {
+				return false
+			}
+			switch compFlag {
+			case 0:
+				total += countPrintableASCII(text)
+			case 1:
+				if compMethod != 0 {
+					return false
+				}
+				c, ok := zlibPrintableASCII(text, maxIconMetadataText-total)
+				if !ok {
+					return false
+				}
+				total += c
+			default:
+				return false
+			}
+		case "IEND":
+			return pos == len(data) && n == 0 && total <= maxIconMetadataText
+		}
+		if total > maxIconMetadataText {
+			return false
+		}
+	}
+	return false
+}
+
+func jpegMetadataOK(data []byte) bool {
+	pos := 2
+	total := 0
+	for pos < len(data) {
+		if data[pos] != 0xff {
+			return false
+		}
+		for pos < len(data) && data[pos] == 0xff {
+			pos++
+		}
+		if pos >= len(data) {
+			return false
+		}
+		marker := data[pos]
+		pos++
+		if marker == 0xd9 {
+			return pos == len(data) && total <= maxIconMetadataText
+		}
+		if marker == 0x01 || (marker >= 0xd0 && marker <= 0xd7) || marker == 0xd8 {
+			continue
+		}
+		if pos+2 > len(data) {
+			return false
+		}
+		segLen := int(data[pos])<<8 | int(data[pos+1])
+		if segLen < 2 || segLen > len(data)-pos {
+			return false
+		}
+		payload := data[pos+2 : pos+segLen]
+		pos += segLen
+		if marker == 0xfe || (marker >= 0xe0 && marker <= 0xef) {
+			total += countPrintableASCII(payload)
+			if total > maxIconMetadataText {
+				return false
+			}
+		}
+		if marker == 0xda {
+			for pos < len(data) {
+				i := bytes.IndexByte(data[pos:], 0xff)
+				if i < 0 {
+					return false
+				}
+				ffPos := pos + i
+				pos = ffPos
+				for pos < len(data) && data[pos] == 0xff {
+					pos++
+				}
+				if pos >= len(data) {
+					return false
+				}
+				b := data[pos]
+				if b == 0x00 || (b >= 0xd0 && b <= 0xd7) {
+					pos++
+					continue
+				}
+				pos = ffPos
+				break
+			}
+		}
+	}
+	return false
+}
+
+func gifMetadataOK(data []byte) bool {
+	if len(data) < 13 {
+		return false
+	}
+	pos := 13
+	if data[10]&0x80 != 0 {
+		pos += 3 * (1 << ((data[10] & 0x07) + 1))
+		if pos > len(data) {
+			return false
+		}
+	}
+	total := 0
+	for pos < len(data) {
+		block := data[pos]
+		pos++
+		switch block {
+		case 0x3b:
+			return pos == len(data) && total <= maxIconMetadataText
+		case 0x2c:
+			if pos+9 > len(data) {
+				return false
+			}
+			imgPacked := data[pos+8]
+			pos += 9
+			if imgPacked&0x80 != 0 {
+				pos += 3 * (1 << ((imgPacked & 0x07) + 1))
+				if pos > len(data) {
+					return false
+				}
+			}
+			if pos >= len(data) {
+				return false
+			}
+			pos++ // LZW minimum code size
+			for {
+				if pos >= len(data) {
+					return false
+				}
+				n := int(data[pos])
+				pos++
+				if n == 0 {
+					break
+				}
+				if pos+n > len(data) {
+					return false
+				}
+				pos += n
+			}
+		case 0x21:
+			if pos >= len(data) {
+				return false
+			}
+			label := data[pos]
+			pos++
+			for {
+				if pos >= len(data) {
+					return false
+				}
+				n := int(data[pos])
+				pos++
+				if n == 0 {
+					break
+				}
+				if pos+n > len(data) {
+					return false
+				}
+				if label == 0xfe {
+					total += countPrintableASCII(data[pos : pos+n])
+					if total > maxIconMetadataText {
+						return false
+					}
+				}
+				pos += n
+			}
+		default:
+			return false
+		}
+	}
+	return false
 }
 
 // validWebP walks the RIFF chunks: the sizes must tile the file exactly, the
@@ -597,6 +877,7 @@ func validWebP(data []byte) bool {
 	}
 	pos := 12
 	first := true
+	metaText := 0
 	for pos < len(data) {
 		if pos+8 > len(data) {
 			return false
@@ -626,8 +907,16 @@ func validWebP(data []byte) bool {
 			default:
 				return false
 			}
-		} else if chunkTextRe.Match(payload) {
-			return false
+		} else {
+			if chunkTextRe.Match(payload) {
+				return false
+			}
+			if tag == "EXIF" || tag == "XMP " {
+				metaText += countPrintableASCII(payload)
+				if metaText > maxIconMetadataText {
+					return false
+				}
+			}
 		}
 		pos = end
 	}
