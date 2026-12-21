@@ -3,11 +3,10 @@
 `mcpx scan` checks the MCP servers you already use for tool poisoning and other attacks on AI agents. It needs no gateway and no config changes.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/rohitgollarahalli/mcpx/main/install.sh | sh
-mcpx scan
+go run github.com/rohitgollarahalli/mcpx/cmd/mcpx@v0.4.0 scan   # nothing installed (needs Go 1.26+)
 ```
 
-No Go toolchain needed: the script downloads the release binary for your OS and checks its SHA-256 checksum before installing it to `~/.local/bin`. See [Install](install.md) for other options.
+No Go toolchain? Use the install script, which downloads the release binary for your OS, checks its SHA-256 checksum and installs it to `~/.local/bin`, or one of the other routes in [Install and try mcpx](install.md), including a Docker image and its limits (it cannot start `npx` or `python` servers). Once `mcpx` is installed, the command is just `mcpx scan`.
 
 `mcpx scan` finds every MCP server configured in **Claude Desktop, Claude Code, Cursor, VS Code, Windsurf, Gemini CLI, and Cline**. It connects to each one the same way your client does, and checks every tool definition (descriptions, parameter schemas, enums, defaults, and server instructions) for known attacks on AI agents:
 
@@ -99,7 +98,7 @@ In the text report, INFO findings are folded into one line per server and rule (
 
 If part of the scan did not run (a server could not be scanned, a server was skipped, a config file was unreadable), the summary says so in red (`1 of 2 servers could not be scanned — 2 tools inspected in the rest: no warnings, 2 info notes`), and it never reads "no issues found" or the green "no warnings". An unreadable config also shows the read or parse error next to its path in the text report, with control and invisible characters escaped. When no tools were inspected at all it reads `no tools were inspected`. JSON and SARIF are unchanged.
 
-Exit codes: `0` clean, `1` a finding at or above `--fail-on` (default `high`), `2` an error, `130` interrupted (SIGINT or SIGTERM). A missing config or a server that could not be scanned counts as an error, so a broken setup never passes a CI gate as clean.
+Exit codes: `0` clean, `1` a finding at or above `--fail-on` (default `high`), `2` an error, `130` interrupted (SIGINT or SIGTERM). A missing config or a server that could not be scanned counts as an error, so a broken setup never passes a CI gate as clean. With `--emit-config` the exit code still follows `--fail-on`, so a scan with a high or critical finding writes the file and then exits 1. Chain it to the gateway with `;`, not `&&`.
 
 ## Scan your MCP configs in CI
 

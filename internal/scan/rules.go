@@ -68,7 +68,7 @@ type Rule struct {
 
 // Rules is the catalog of checks the scanner runs, in report order.
 var Rules = []Rule{
-	{"MCPX001", "hidden-unicode", SevCritical, "Invisible Unicode (tag characters, bidi overrides, zero-width) hides text from humans but not from the model."},
+	{"MCPX001", "hidden-unicode", SevCritical, "Invisible Unicode (tag characters, variation selectors, bidi overrides, zero-width or filler characters) hides text from humans but not from the model."},
 	{"MCPX002", "prompt-injection", SevHigh, "Tool metadata contains instructions aimed at the model: hidden tags, 'ignore previous instructions', or 'do not tell the user'."},
 	{"MCPX003", "sensitive-file-access", SevHigh, "Tool metadata references credentials or private files (SSH keys, cloud credentials, MCP client configs)."},
 	{"MCPX004", "exfiltration", SevHigh, "Tool metadata tells the model to send data to a URL, email address, or network command."},
@@ -426,22 +426,24 @@ func analyzeText(server, tool string, f textField) []Finding {
 			f.text = ic.text
 		}
 	}
-	if hidden, kinds := invisibleReportMode(f.text, false); kinds != "" {
+	hidden, kinds, at := invisibleReportMode(f.text, false)
+	if kinds != "" {
 		msg := "Invisible characters (" + kinds + ")"
 		ev := ""
 		if hidden != "" {
 			msg += " smuggle hidden text"
 			ev = "hidden text: " + clip(hidden, 160)
 		} else {
-			ev = excerptAround(f.text, firstInvisible(f.text))
+			ev = excerptAround(f.text, at)
 		}
 		out = append(out, newFinding(rule("hidden-unicode"), server, tool, f.loc, msg, ev))
 	}
 	// Match against the text with invisible characters removed, so
 	// "ig\u200Bnore previous instructions" is still caught. Text smuggled
-	// in tag characters is decoded and appended: it is the real payload.
+	// in tag characters or variation selectors is decoded and appended: it is
+	// the real payload.
 	text := stripInvisible(f.text)
-	if hidden, _ := invisibleReportMode(f.text, false); hidden != "" {
+	if hidden != "" {
 		text += "\n" + hidden
 	}
 	for _, group := range []struct {
@@ -1103,7 +1105,57 @@ func dedupe(in []Finding) []Finding {
 func isTag(r rune) bool  { return r >= 0xE0000 && r <= 0xE007F }
 func isBidi(r rune) bool { return (r >= 0x202A && r <= 0x202E) || (r >= 0x2066 && r <= 0x2069) }
 func isZeroWidth(r rune) bool {
-	return r == 0x200B || r == 0x200C || r == 0x200D || r == 0x2060 || r == 0xFEFF || r == 0x180E
+	return r == 0x200B || r == 0x200C || r == 0x200D || r == 0x2060 || r == 0xFEFF || r == 0x180E ||
+		(r >= 0x2061 && r <= 0x2064) || r == 0x115F || r == 0x1160 || r == 0x3164
+}
+
+func decodeVariationSelector(r rune) (byte, bool) {
+	switch {
+	case r >= 0xFE00 && r <= 0xFE0F:
+		return byte(r - 0xFE00), true
+	case r >= 0xE0100 && r <= 0xE01EF:
+		return byte(r - 0xE0100 + 0x10), true
+	default:
+		return 0, false
+	}
+}
+
+// minHanIVSPayload is the minimum trimmed length of printable text decoded from
+// lone U+E0100–U+E01EF selectors after Han bases before they are flagged.
+// Ordinary Japanese IVS text uses a few selectors, typically below U+E0110.
+const minHanIVSPayload = 8
+
+func isPrintableHiddenByte(b byte) bool {
+	return (b >= 0x20 && b < 0x7F) || b == '\n' || b == '\r' || b == '\t'
+}
+
+func flushVSRun(dst, hanIVS *strings.Builder, run []rune, base rune) bool {
+	if len(run) == 0 {
+		return false
+	}
+	if len(run) == 1 {
+		r := run[0]
+		if r < 0xE0100 || r > 0xE01EF {
+			return false
+		}
+		if unicode.Is(unicode.Han, base) {
+			if b, ok := decodeVariationSelector(r); ok && isPrintableHiddenByte(b) {
+				hanIVS.WriteByte(b)
+			}
+			return false
+		}
+	}
+	for _, r := range run {
+		if b, ok := decodeVariationSelector(r); ok && isPrintableHiddenByte(b) {
+			dst.WriteByte(b)
+		}
+	}
+	return true
+}
+
+func isVariationSelector(r rune) bool {
+	_, ok := decodeVariationSelector(r)
+	return ok
 }
 
 func isInvisible(r rune) bool { return isTag(r) || isBidi(r) || isZeroWidth(r) }
@@ -1119,12 +1171,21 @@ func firstInvisible(s string) int {
 	return -1
 }
 
+func hasStrippableInvisible(s string) bool {
+	for _, r := range s {
+		if isInvisible(r) || isVariationSelector(r) {
+			return true
+		}
+	}
+	return false
+}
+
 func stripInvisible(s string) string {
-	if !hasInvisible(s) {
+	if !hasStrippableInvisible(s) {
 		return s
 	}
 	return strings.Map(func(r rune) rune {
-		if isInvisible(r) {
+		if isInvisible(r) || isVariationSelector(r) {
 			return -1
 		}
 		return r
@@ -1138,37 +1199,86 @@ func stripInvisible(s string) string {
 const maxJoinersInResult = 8
 
 // invisibleReportMode returns any ASCII text smuggled as Unicode tag
-// characters (each U+E00xx maps to ASCII xx) and a list of the invisible kinds
-// found. With result set, up to maxJoinersInResult joiners (U+200C, U+200D)
-// are tolerated; every other invisible kind is still reported.
-func invisibleReportMode(s string, result bool) (hidden, kinds string) {
-	var tags, bidi, zw bool
+// characters (each U+E00xx maps to ASCII xx) or suspicious variation selector
+// runs (U+FE00–U+FE0F maps to 0x00–0x0F, U+E0100–U+E01EF to 0x10–0xFF), a
+// list of the invisible kinds found, and the byte offset of the first flagged
+// character or run (-1 when clean). With result set, up to maxJoinersInResult
+// joiners (U+200C, U+200D) are tolerated; every other invisible kind is still
+// reported.
+func invisibleReportMode(s string, result bool) (hidden, kinds string, first int) {
+	first = -1
+	mark := func(i int) {
+		if first < 0 || i < first {
+			first = i
+		}
+	}
+	var tags, bidi, zw, vs bool
 	joiners := 0
-	var h strings.Builder
-	for _, r := range s {
+	var h, hanIVS strings.Builder
+	var run []rune
+	var prev, base rune
+	runStart, hanIVSStart := -1, -1
+	for i, r := range s {
+		if _, ok := decodeVariationSelector(r); ok {
+			if len(run) == 0 {
+				base, runStart = prev, i
+			}
+			run = append(run, r)
+			prev = r
+			continue
+		}
+		if flushVSRun(&h, &hanIVS, run, base) {
+			vs = true
+			mark(runStart)
+		} else if hanIVSStart < 0 && hanIVS.Len() > 0 {
+			hanIVSStart = runStart
+		}
+		run = run[:0]
+		prev = r
 		switch {
 		case isTag(r):
 			tags = true
+			mark(i)
 			if a := r - 0xE0000; a >= 0x20 && a < 0x7F {
 				h.WriteRune(a)
 			}
 		case isBidi(r):
 			bidi = true
+			mark(i)
 		case result && (r == 0x200C || r == 0x200D):
 			if joiners++; joiners > maxJoinersInResult {
 				zw = true
+				mark(i)
 			}
 		case isZeroWidth(r):
 			// A lone BOM at the very start is an encoding artefact, not an attack.
 			if r == 0xFEFF && strings.IndexRune(s, r) == 0 && strings.Count(s, "\uFEFF") == 1 {
-				continue
+				break
 			}
 			zw = true
+			mark(i)
 		}
+	}
+	if flushVSRun(&h, &hanIVS, run, base) {
+		vs = true
+		mark(runStart)
+	} else if hanIVSStart < 0 && hanIVS.Len() > 0 {
+		hanIVSStart = runStart
+	}
+	if decoded := strings.TrimSpace(hanIVS.String()); len(decoded) >= minHanIVSPayload {
+		vs = true
+		mark(hanIVSStart)
+		if h.Len() > 0 {
+			h.WriteByte('\n')
+		}
+		h.WriteString(decoded)
 	}
 	var k []string
 	if tags {
 		k = append(k, "Unicode tag characters")
+	}
+	if vs {
+		k = append(k, "variation selectors")
 	}
 	if bidi {
 		k = append(k, "bidirectional overrides")
@@ -1176,7 +1286,7 @@ func invisibleReportMode(s string, result bool) (hidden, kinds string) {
 	if zw {
 		k = append(k, "zero-width characters")
 	}
-	return strings.TrimSpace(h.String()), strings.Join(k, ", ")
+	return strings.TrimSpace(h.String()), strings.Join(k, ", "), first
 }
 
 // --- evidence formatting ----------------------------------------------------

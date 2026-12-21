@@ -8,6 +8,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `mcpx scan`: MCPX001 now detects and decodes suspicious Unicode variation selector runs (`U+FE00–U+FE0F`, `U+E0100–U+E01EF`) and lone `U+E0100–U+E01EF` selectors spread across Han characters, checking the decoded text with the other scan rules, while leaving a single `U+FE00–U+FE0F` (such as emoji + `U+FE0F`) and normal CJK IVS unflagged. It also flags invisible math operators (`U+2061–U+2064`) and Hangul fillers (`U+115F`, `U+1160`, `U+3164`) (#325).
 - `mcpx suggest --audit <file> [--since 30d] [--config mcpx.yaml]` reads the audit log and ranks tools per server by calls, denials and errors, lists `allow_tools` entries that were never called, and prints a suggested `allow_tools` block per server. It only reads files and never edits the config. See `docs/suggest.md` (#312).
 
 - Prometheus alert rules for gateway availability, backend circuit breakers, 5xx ratios, policy denial spikes, authentication failures, DLP findings and slow requests. The observability Compose demo loads the rules automatically; `docs/observability.md` documents thresholds and loading them into an existing Prometheus. A Go test checks alert metric names against the collector output (#212).
@@ -17,6 +18,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 
 - `mcpx scan`: MCPX008 icon exemption now caps total printable ASCII text (runs of 8+ characters) across non-pixel metadata chunks (PNG non-image chunks, JPEG `COM`/`APPn`, all GIF extensions, WebP non-image chunks) at 512 bytes (#324).
+- OpenAPI query array parameters with `style: pipeDelimited` or `style: spaceDelimited` now join values with `|` or a space instead of a comma (#293).
+
+
 - A `tracing.endpoint` that is not a plain `host:port`, such as `http://localhost:4318`, `localhost:4318/v1/traces` or a value with spaces or line breaks, now fails the config load with an error that shows the `host:port` form. Such a config started before, but every trace export failed. **Upgrade note:** remove any `http://` or `https://`, path, spaces or line breaks from `tracing.endpoint` (use `tracing.insecure: false` for HTTPS), or the gateway will not start; a rejected reload keeps the running config (#299).
 
 - `uptime` in `/health` no longer goes back to zero on a config reload. It now counts from the process start, like `mcpx_uptime_seconds` in `/metrics` (#298).
@@ -37,10 +41,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Fix OAuth metadata discovery when `auth.oauth.resource` contains a path. For `https://gateway.example.com/mcp`, the `401` challenge now advertises `https://gateway.example.com/.well-known/oauth-protected-resource/mcp`, and the gateway serves the metadata there without a token. Previously it advertised `/mcp/.well-known/oauth-protected-resource`, which returned `401`. The root metadata endpoint remains available, and resources without a path keep the same discovery URL. Configuration loading also rejects malformed or relative resource URLs, fragments, literal double quotes or backslashes in queries, invalid percent-encoding, consecutive path slashes and dot segments. An invalid resource prevents startup, and a rejected reload keeps the previous configuration running. **Upgrade note:** previously accepted resource identifiers such as `urn:mcpx` or `gateway` must be replaced with an absolute URL with a host before upgrading, or the gateway will fail to start. Valid queries and escaped path characters retain their configured values. (#228)
 
+- `mcpx scan`: the text report's next-step hint now chains `--emit-config` into the gateway with `;` instead of `&&`, so the gateway still starts when the scan exits 1 for a finding at or above `--fail-on` (#322).
+
 ### Changed
 
 - A test now fails when a `stdio.Config` field is neither compared in `sameSpawn` nor listed as deliberately ignored, so a new spawn setting cannot silently keep a stale child on reload (#281).
-
+- `install.sh` now ends with a clear next step: `mcpx scan`, or the full path to the binary when the install directory is not on your PATH. New [docs/install.md](docs/install.md) lists ways to try `mcpx scan` without installing (Go, Docker), and `packaging/homebrew/mcpx.rb` holds the formula for a future Homebrew tap (#65).
 - README: add "Status and limits" and "Help wanted" sections (#270).
 - README: lead with `mcpx scan`, cut to about 90 lines. The gateway quick start, features, install options, limits and the GitHub Action reference moved to `docs/`. `docs/comparison.md` now compares the scanners and two more gateways (#277).
 
