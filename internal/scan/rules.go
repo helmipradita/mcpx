@@ -633,7 +633,8 @@ func (c *printableRunCounter) Exceeded() bool {
 }
 
 func zlibPrintableASCII(src []byte, counter *printableRunCounter) bool {
-	zr, err := zlib.NewReader(bytes.NewReader(src))
+	br := bytes.NewReader(src)
+	zr, err := zlib.NewReader(br)
 	if err != nil {
 		return false
 	}
@@ -656,6 +657,15 @@ func zlibPrintableASCII(src []byte, counter *printableRunCounter) bool {
 			}
 		}
 		if err == io.EOF {
+			// Bytes after the zlib stream are still chunk payload: count them
+			// so scannable text cannot hide behind a valid stream.
+			if br.Len() > 0 {
+				tail := make([]byte, br.Len())
+				if _, err := io.ReadFull(br, tail); err != nil {
+					return false
+				}
+				counter.Add(tail)
+			}
 			counter.Break()
 			return true
 		}
@@ -680,7 +690,7 @@ func pngMetadataOK(data []byte) bool {
 		payload := data[pos+8 : pos+8+n]
 		pos += 12 + n
 		switch chunkType {
-		case "IHDR", "PLTE", "IDAT":
+		case "IHDR", "PLTE", "IDAT", "fdAT":
 		case "zTXt":
 			nul := bytes.IndexByte(payload, 0)
 			if nul < 0 || nul+2 > len(payload) || payload[nul+1] != 0 {
