@@ -88,9 +88,14 @@ long text), or to an SVG document whose first element is `<svg>`. Every raster
 must also contain no run of 200 or more printable ASCII characters, and at most
 512 bytes of total printable ASCII text (counted in runs of 8 or more
 characters) across non-pixel metadata chunks (all PNG chunks except `IHDR`,
-`PLTE`, `IDAT` and `IEND`, JPEG `COM`/`APPn`, all GIF extensions, and all WebP
-chunks except image chunks). Non-ASCII text (such as UTF-8 CJK) is not counted
-by this cap. The declared
+`PLTE`, `IDAT`, `fdAT` and `IEND`, JPEG `COM`/`APPn`, all GIF extensions, and
+all WebP chunks except image chunks; WebP `VP8 `, `ALPH`, `ANIM` and `ANMF`
+payloads are not counted). Compressed PNG text chunks (`iCCP`, `zTXt`,
+compressed `iTXt`) are decompressed and counted, including any bytes after the
+zlib stream, but only up to 64 KiB decompressed per chunk; a chunk that
+decompresses to more is rejected. Text broken into runs shorter than 8
+characters is not counted by this cap (an accepted trade-off). Non-ASCII text
+(such as UTF-8 CJK) is not counted by this cap. The declared
 MIME type is not trusted, and the same blob in any other field is still
 reported. Magic bytes followed by text, text after the end of the image,
 truncated images and images that fail to decode are reported. Icon sources over
