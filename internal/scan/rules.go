@@ -554,15 +554,17 @@ var (
 const (
 	maxIconPixels             = 16_000_000
 	maxIconMetadataText       = 512
+	minIconMetadataTextRun    = 8
 	maxIconMetadataDecompress = 64 << 10
 )
 
 // validRaster reports whether data decodes as a real PNG, JPEG or GIF (a full
 // decode, so chunk checksums and pixel data are checked), or is a well-formed
 // WebP container, contains no printable-ASCII run of 200 or more characters,
-// and holds at most 512 bytes of printable ASCII across non-pixel metadata
-// chunks. The text-run and metadata-cap rules are heuristics: hidden data in
-// pixel data or metadata below those thresholds is not detected.
+// and holds at most 512 bytes of printable ASCII (in runs of 8 or more
+// characters) across non-pixel metadata chunks. The text-run and metadata-cap
+// rules are heuristics: hidden data in pixel data, non-ASCII text, or metadata
+// below those thresholds is not detected.
 func validRaster(data []byte) bool {
 	var metaOK func([]byte) bool
 	switch {
@@ -602,51 +604,70 @@ func validRaster(data []byte) bool {
 	return metaOK(data)
 }
 
-func countPrintableASCII(b []byte) int {
-	n := 0
-	for _, c := range b {
-		if c >= 0x20 && c <= 0x7e {
-			n++
-		}
-	}
-	return n
+type printableRunCounter struct {
+	run   int
+	total int
 }
 
-func zlibPrintableASCII(src []byte, limit int) (int, bool) {
+func (c *printableRunCounter) Add(b []byte) {
+	for _, ch := range b {
+		if ch >= 0x20 && ch <= 0x7e {
+			c.run++
+			if c.run == minIconMetadataTextRun {
+				c.total += minIconMetadataTextRun
+			} else if c.run > minIconMetadataTextRun {
+				c.total++
+			}
+		} else {
+			c.run = 0
+		}
+	}
+}
+
+func (c *printableRunCounter) Break() {
+	c.run = 0
+}
+
+func (c *printableRunCounter) Exceeded() bool {
+	return c.total > maxIconMetadataText
+}
+
+func zlibPrintableASCII(src []byte, counter *printableRunCounter) bool {
 	zr, err := zlib.NewReader(bytes.NewReader(src))
 	if err != nil {
-		return 0, false
+		return false
 	}
 	defer zr.Close()
 
 	lr := io.LimitReader(zr, maxIconMetadataDecompress+1)
 	var buf [512]byte
 	decompressed := 0
-	printable := 0
 	for {
 		n, err := lr.Read(buf[:])
 		if n > 0 {
 			decompressed += n
 			if decompressed > maxIconMetadataDecompress {
-				return 0, false
+				return false
 			}
-			printable += countPrintableASCII(buf[:n])
-			if printable > limit {
-				return printable, true
+			counter.Add(buf[:n])
+			if counter.Exceeded() {
+				counter.Break()
+				return true
 			}
 		}
 		if err == io.EOF {
-			return printable, true
+			counter.Break()
+			return true
 		}
 		if err != nil {
-			return 0, false
+			return false
 		}
 	}
 }
 
 func pngMetadataOK(data []byte) bool {
 	pos := len(pngSig)
-	total := 0
+	var counter printableRunCounter
 	for pos < len(data) {
 		if pos+12 > len(data) || data[pos]&0x80 != 0 {
 			return false
@@ -659,22 +680,20 @@ func pngMetadataOK(data []byte) bool {
 		payload := data[pos+8 : pos+8+n]
 		pos += 12 + n
 		switch chunkType {
-		case "tEXt":
-			total += countPrintableASCII(payload)
+		case "IHDR", "PLTE", "IDAT":
 		case "zTXt":
 			nul := bytes.IndexByte(payload, 0)
 			if nul < 0 || nul+2 > len(payload) || payload[nul+1] != 0 {
 				return false
 			}
-			total += countPrintableASCII(payload[:nul])
-			if total > maxIconMetadataText {
+			counter.Add(payload[:nul])
+			counter.Break()
+			if counter.Exceeded() {
 				return false
 			}
-			c, ok := zlibPrintableASCII(payload[nul+2:], maxIconMetadataText-total)
-			if !ok {
+			if !zlibPrintableASCII(payload[nul+2:], &counter) {
 				return false
 			}
-			total += c
 		case "iTXt":
 			nul1 := bytes.IndexByte(payload, 0)
 			if nul1 < 0 || nul1+3 > len(payload) {
@@ -695,29 +714,49 @@ func pngMetadataOK(data []byte) bool {
 			}
 			transKey := rest[:nul3]
 			text := rest[nul3+1:]
-			total += countPrintableASCII(payload[:nul1]) + countPrintableASCII(langTag) + countPrintableASCII(transKey)
-			if total > maxIconMetadataText {
+			counter.Add(payload[:nul1])
+			counter.Break()
+			counter.Add(langTag)
+			counter.Break()
+			counter.Add(transKey)
+			counter.Break()
+			if counter.Exceeded() {
 				return false
 			}
 			switch compFlag {
 			case 0:
-				total += countPrintableASCII(text)
+				counter.Add(text)
+				counter.Break()
 			case 1:
 				if compMethod != 0 {
 					return false
 				}
-				c, ok := zlibPrintableASCII(text, maxIconMetadataText-total)
-				if !ok {
+				if !zlibPrintableASCII(text, &counter) {
 					return false
 				}
-				total += c
 			default:
 				return false
 			}
+		case "iCCP":
+			nul := bytes.IndexByte(payload, 0)
+			if nul < 0 || nul+2 > len(payload) || payload[nul+1] != 0 {
+				return false
+			}
+			counter.Add(payload[:nul])
+			counter.Break()
+			if counter.Exceeded() {
+				return false
+			}
+			if !zlibPrintableASCII(payload[nul+2:], &counter) {
+				return false
+			}
 		case "IEND":
-			return pos == len(data) && n == 0 && total <= maxIconMetadataText
+			return pos == len(data) && n == 0 && !counter.Exceeded()
+		default:
+			counter.Add(payload)
+			counter.Break()
 		}
-		if total > maxIconMetadataText {
+		if counter.Exceeded() {
 			return false
 		}
 	}
@@ -726,7 +765,7 @@ func pngMetadataOK(data []byte) bool {
 
 func jpegMetadataOK(data []byte) bool {
 	pos := 2
-	total := 0
+	var counter printableRunCounter
 	for pos < len(data) {
 		if data[pos] != 0xff {
 			return false
@@ -740,7 +779,7 @@ func jpegMetadataOK(data []byte) bool {
 		marker := data[pos]
 		pos++
 		if marker == 0xd9 {
-			return pos == len(data) && total <= maxIconMetadataText
+			return pos == len(data) && !counter.Exceeded()
 		}
 		if marker == 0x01 || (marker >= 0xd0 && marker <= 0xd7) || marker == 0xd8 {
 			continue
@@ -755,8 +794,9 @@ func jpegMetadataOK(data []byte) bool {
 		payload := data[pos+2 : pos+segLen]
 		pos += segLen
 		if marker == 0xfe || (marker >= 0xe0 && marker <= 0xef) {
-			total += countPrintableASCII(payload)
-			if total > maxIconMetadataText {
+			counter.Add(payload)
+			counter.Break()
+			if counter.Exceeded() {
 				return false
 			}
 		}
@@ -798,13 +838,13 @@ func gifMetadataOK(data []byte) bool {
 			return false
 		}
 	}
-	total := 0
+	var counter printableRunCounter
 	for pos < len(data) {
 		block := data[pos]
 		pos++
 		switch block {
 		case 0x3b:
-			return pos == len(data) && total <= maxIconMetadataText
+			return pos == len(data) && !counter.Exceeded()
 		case 0x2c:
 			if pos+9 > len(data) {
 				return false
@@ -839,8 +879,7 @@ func gifMetadataOK(data []byte) bool {
 			if pos >= len(data) {
 				return false
 			}
-			label := data[pos]
-			pos++
+			pos++ // extension label
 			for {
 				if pos >= len(data) {
 					return false
@@ -848,16 +887,15 @@ func gifMetadataOK(data []byte) bool {
 				n := int(data[pos])
 				pos++
 				if n == 0 {
+					counter.Break()
 					break
 				}
 				if pos+n > len(data) {
 					return false
 				}
-				if label == 0xfe {
-					total += countPrintableASCII(data[pos : pos+n])
-					if total > maxIconMetadataText {
-						return false
-					}
+				counter.Add(data[pos : pos+n])
+				if counter.Exceeded() {
+					return false
 				}
 				pos += n
 			}
@@ -877,7 +915,7 @@ func validWebP(data []byte) bool {
 	}
 	pos := 12
 	first := true
-	metaText := 0
+	var counter printableRunCounter
 	for pos < len(data) {
 		if pos+8 > len(data) {
 			return false
@@ -911,9 +949,12 @@ func validWebP(data []byte) bool {
 			if chunkTextRe.Match(payload) {
 				return false
 			}
-			if tag == "EXIF" || tag == "XMP " {
-				metaText += countPrintableASCII(payload)
-				if metaText > maxIconMetadataText {
+			switch tag {
+			case "VP8 ", "VP8L", "VP8X", "ANIM", "ANMF", "ALPH":
+			default:
+				counter.Add(payload)
+				counter.Break()
+				if counter.Exceeded() {
 					return false
 				}
 			}
